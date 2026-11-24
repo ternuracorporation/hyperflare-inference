@@ -21,6 +21,16 @@ class PromptEncoder(IntEnum):
     TML_V0 = 3
 
 
+class QwenPositionScheme(IntEnum):
+    CORNER_MAX = 0
+    CENTERED_STEP = 1
+
+
+class QwenResizeKernel(IntEnum):
+    TORCHVISION_BICUBIC = 0
+    PILLOW_BICUBIC = 1
+
+
 TOKEN_FIELDS = ("bos_token", "eos_token", "unk_token", "sep_token", "pad_token", "cls_token", "mask_token")
 
 IMAGE_PROFILES = frozenset({
@@ -167,20 +177,49 @@ def _validate_image_payload(profile: str, payload: Mapping[str, Any]) -> dict[st
             "max_tokens": _validate_positive_int(payload["max_tokens"], "max_tokens"),
         }
     if profile == "qwen":
-        expected_keys = {"min_pixels", "max_pixels", "position_side", "image_token_id", "video_token_id"}
-        if set(payload) != expected_keys:
+        required_keys = {"min_pixels", "max_pixels", "position_side", "image_token_id", "video_token_id"}
+        optional_keys = {"image_mean", "image_std", "position_scheme", "resize_kernel"}
+        keys = set(payload)
+        if not required_keys.issubset(keys) or not keys.issubset(required_keys | optional_keys):
             raise ValueError("unsupported qwen image payload fields")
         min_pixels = _validate_positive_int(payload["min_pixels"], "resize area")
         max_pixels = _validate_positive_int(payload["max_pixels"], "resize area")
         if min_pixels > max_pixels:
             raise ValueError("unsupported image processor resize area")
-        return {
+        result: dict[str, Any] = {
             "min_pixels": min_pixels,
             "max_pixels": max_pixels,
             "position_side": _validate_positive_int(payload["position_side"], "position_side"),
             "image_token_id": _validate_uint32(payload["image_token_id"], "image_token_id"),
             "video_token_id": _validate_uint32(payload["video_token_id"], "video_token_id"),
         }
+        has_mean = "image_mean" in payload and payload["image_mean"] is not None
+        has_std = "image_std" in payload and payload["image_std"] is not None
+        if has_mean != has_std:
+            raise ValueError("qwen image_mean and image_std must be specified together")
+        if has_mean:
+            for key in ("image_mean", "image_std"):
+                values = payload[key]
+                if (not isinstance(values, (list, tuple)) or len(values) != 3
+                        or any(type(v) not in (int, float) or not math.isfinite(v) for v in values)
+                        or (key == "image_std" and any(v <= 0 for v in values))):
+                    raise ValueError(f"unsupported image processor {key}")
+                result[key] = [float(v) for v in values]
+        if "position_scheme" in payload and payload["position_scheme"] is not None:
+            scheme = payload["position_scheme"]
+            if type(scheme) is bool or not isinstance(scheme, int) or scheme not in (0, 1):
+                raise ValueError("position_scheme must be a QwenPositionScheme")
+            scheme = QwenPositionScheme(int(scheme))
+            if scheme != QwenPositionScheme.CORNER_MAX:
+                result["position_scheme"] = int(scheme)
+        if "resize_kernel" in payload and payload["resize_kernel"] is not None:
+            kernel = payload["resize_kernel"]
+            if type(kernel) is bool or not isinstance(kernel, int) or kernel not in (0, 1):
+                raise ValueError("resize_kernel must be a QwenResizeKernel")
+            kernel = QwenResizeKernel(int(kernel))
+            if kernel != QwenResizeKernel.TORCHVISION_BICUBIC:
+                result["resize_kernel"] = int(kernel)
+        return result
     if profile == "mimo":
         expected_keys = {"min_pixels", "max_pixels", "image_mean", "image_std"}
         if set(payload) != expected_keys:
