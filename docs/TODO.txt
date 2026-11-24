@@ -365,3 +365,8 @@
 
 [ ] Guard or stride the 65,535 * 1024 (~64 MiB/uint8 row) gridDim.y ceiling
     in ignition/components/state.py row kernels.
+[ ] Load and serve a previously exported multimodal Qwen core (exported before
+    the optional channel normalization, QwenPositionScheme, and QwenResizeKernel
+    fields were added to QwenImageSettings) under flare run to complete
+    runtime-core backward-compatibility qualification beyond protobuf wire-byte
+    and identity-domain unit tests.
