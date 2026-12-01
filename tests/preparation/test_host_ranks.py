@@ -329,3 +329,110 @@ def test_host_export_without_configured_cache_fails_before_peer_commands(tmp_pat
             group, None, options={}, export_id='export', images=None,
             storage=SimpleNamespace(host_regions=[]), publisher=object())
     assert side_effects == [], f"peer or workspace side effects: {side_effects}"
+
+
+def test_host_rendezvous_validates_b12x_environment():
+    owner = HostRendezvous("127.0.0.1:0", 2, identity="same", topology=topology("zero"),
+                           b12x_environment={"B12X_W4A16_A4_PREFILL": "1"})
+    owner.listener.close()
+    assert owner.b12x_environment == {"B12X_W4A16_A4_PREFILL": "1"}
+
+    for bad in ({"OTHER_VAR": "1"}, {"B12X_COMPILE_CACHE_DIR": "/tmp/x"}, {"B12X_FLAG": 1}):
+        with pytest.raises(ValueError, match="b12x environment"):
+            HostRendezvous("127.0.0.1:0", 2, identity="same", topology=topology("zero"),
+                           b12x_environment=bad)
+
+
+def test_serve_peer_applies_b12x_environment_and_remaps_kernel_cache(tmp_path, monkeypatch):
+    import contextlib
+    import os
+    import signal
+    from pathlib import Path
+    from types import SimpleNamespace
+    import torch.distributed as dist
+
+    from ignition.preparation import checkpoint_source as transport
+    from ignition.preparation.bootstrap import BasePreparationConfig
+
+    rank0_cache = tmp_path / "rank0-host" / "kernels"
+    peer_cache = tmp_path / "peer-host" / "kernels"
+    observed = {}
+
+    monkeypatch.delenv("B12X_W4A16_A4_PREFILL", raising=False)
+    monkeypatch.delenv("B12X_W4A16_SMALL_M_HOST_BARRIER_RESET", raising=False)
+
+    def prepare(snapshot, config, *, rank, group, progress=None):
+        observed["rank"] = rank
+        observed["kernel_cache"] = config.kernel_cache
+        observed["a4_prefill"] = os.environ.get("B12X_W4A16_A4_PREFILL")
+        observed["host_barrier_reset"] = os.environ.get("B12X_W4A16_SMALL_M_HOST_BARRIER_RESET")
+        return SimpleNamespace(memory_report={}, manifest=lambda: None, close=lambda: None)
+
+    class FakeSource:
+        def __init__(self, *args, **kwargs):
+            self.stats = {"payload_bytes": 0}
+            self.streams = 1
+            self.channel_stats = []
+
+        def activate(self):
+            return contextlib.nullcontext(tmp_path)
+
+        def finish(self, *, keep_transport=False):
+            pass
+
+        def report(self):
+            return {"transport": "test", "payload_seconds": 0.0, "payload_gbps": 0.0}
+
+        def close_transport(self):
+            pass
+
+        def close(self):
+            pass
+
+    class Control:
+        def getsockname(self):
+            return "127.0.0.1", 0
+
+        def close(self):
+            pass
+
+    config = BasePreparationConfig(kernel_cache=rank0_cache)
+    assignment = {
+        "config": config,
+        "prepare": prepare,
+        "store": ("127.0.0.1", 1234),
+        "exporting": False,
+        "b12x_environment": {"B12X_W4A16_SMALL_M_HOST_BARRIER_RESET": "0"},
+    }
+    commands = iter((
+        ("b12x-environment", {"B12X_W4A16_A4_PREFILL": "1"}),
+        ("checkpoint-source", None),
+        assignment,
+        "close",
+    ))
+
+    monkeypatch.setattr(transport, "RemoteSource", FakeSource)
+    monkeypatch.setattr(transport, "token", lambda path: b"test" * 8)
+    monkeypatch.setattr(host_ranks, "_watch_until_closed", lambda *args, **kwargs: None)
+    monkeypatch.setattr(host_ranks, "_use_interface", lambda *args: None)
+    monkeypatch.setattr(host_ranks, "receive_object", lambda *args: next(commands))
+    monkeypatch.setattr(host_ranks, "send_object", lambda *args: None)
+    monkeypatch.setattr(dist, "TCPStore", lambda *args, **kwargs: None)
+    monkeypatch.setattr(dist, "init_process_group", lambda *args, **kwargs: None)
+    monkeypatch.setattr(dist, "destroy_process_group", lambda: None)
+
+    previous = signal.getsignal(signal.SIGINT)
+    try:
+        host_ranks.serve_peer(
+            Control(), SimpleNamespace(close=lambda: None), 1, 2,
+            hub_cache=tmp_path, export_staging=tmp_path, kernel_cache=peer_cache, identity="test",
+        )
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+    assert observed == {
+        "rank": 1,
+        "kernel_cache": Path(peer_cache),
+        "a4_prefill": "1",
+        "host_barrier_reset": "0",
+    }

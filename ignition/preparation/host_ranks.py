@@ -32,7 +32,7 @@ import struct
 import threading
 import time
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 
@@ -198,17 +198,39 @@ class _Peer:
     executor: socket.socket | None = None
 
 
+def _validate_b12x_environment(environment):
+    if not environment:
+        return {}
+    resolved = dict(environment)
+    if any(not isinstance(name, str) or not name.startswith("B12X_")
+           or name == "B12X_COMPILE_CACHE_DIR" or not isinstance(value, str)
+           for name, value in resolved.items()):
+        raise ValueError("b12x environment settings must map non-cache B12X_ names to string values")
+    return resolved
+
+
+def _remap_peer_config(config, *, kernel_cache):
+    if config is None or kernel_cache is None or not hasattr(config, "kernel_cache"):
+        return config
+    local_cache = Path(kernel_cache)
+    if is_dataclass(config) and not isinstance(config, type):
+        return replace(config, kernel_cache=local_cache)
+    setattr(config, "kernel_cache", local_cache)
+    return config
+
+
 class HostRendezvous:
     """Rank zero's listener: admits one process per peer rank, each on its own host."""
 
     def __init__(self, address, world, *, identity, topology, checkpoint_token_file="~/.config/flare/agent.token",
-                 checkpoint_fabric=None):
+                 checkpoint_fabric=None, b12x_environment=()):
         if world not in (2, 3, 4, 6):
             raise ValueError("multi-host tensor parallelism requires two, three, four, or six ranks")
         self.address, self.world = parse_address(address), world
         self.identity, self.topology = identity, topology
         self.checkpoint_token_file = checkpoint_token_file
         self.checkpoint_fabric = checkpoint_fabric
+        self.b12x_environment = _validate_b12x_environment(b12x_environment)
         self.session = secrets.token_hex(16)
         self.listener = socket.create_server(self.address, reuse_port=False)
         self.peers = {}
@@ -288,7 +310,8 @@ class HostRendezvous:
         else:
             reject(f"unknown rank channel {hello.get('channel')!r}")
 
-    def prepare(self, snapshot, config, prepare, *, checkpoint, progress=None, core_storage=None):
+    def prepare(self, snapshot, config, prepare, *, checkpoint, progress=None, core_storage=None,
+                b12x_environment=None):
         """Prepare every rank before returning the root-owned group; any failure ends every rank.
 
         With `core_storage`, every rank prepares into its own core storage for export.
@@ -299,6 +322,8 @@ class HostRendezvous:
 
         if dist.is_initialized():
             raise RuntimeError("rank preparation requires exclusive ownership of the control group")
+        b12x_env = (self.b12x_environment if b12x_environment is None
+                    else _validate_b12x_environment(b12x_environment))
         snapshot = Path(snapshot)
         local = Path(checkpoint.repository)
         if local.is_absolute():
@@ -317,6 +342,9 @@ class HostRendezvous:
         try:
             key = token(self.checkpoint_token_file)
             with phase(progress, "Admit checkpoint range readers"):
+                if b12x_env:
+                    for control in controls:
+                        send_object(control, ("b12x-environment", b12x_env))
                 if self.checkpoint_fabric is not None:
                     from .checkpoint_fabric import FabricSource
 
@@ -346,7 +374,7 @@ class HostRendezvous:
                 self.store = dist.TCPStore(self.address[0], 0, self.world, True, timeout=_PREPARATION_TIMEOUT,
                                            wait_for_workers=False)
                 assignment = {"store": (self.address[0], self.store.port), "config": config, "prepare": prepare,
-                              "exporting": core_storage is not None}
+                              "exporting": core_storage is not None, "b12x_environment": b12x_env}
                 for control in controls:
                     send_object(control, assignment)
                 dist.init_process_group("gloo", store=self.store, rank=0, world_size=self.world,
@@ -595,7 +623,7 @@ def knock(address, rank, world, *, identity, topology, timeout=600.0, report=Non
 
 
 def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, export_staging=None,
-               core_cache=None,
+               core_cache=None, kernel_cache=None,
                checkpoint_token_file="~/.config/flare/agent.token", identity=None):
     """Prepare one peer from owned checkpoint metadata and requested source ranges, report
     memory, and serve until coordinated drain.
@@ -615,6 +643,9 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
         from .checkpoint_source import RemoteSource, token
 
         command = receive_object(control)
+        if isinstance(command, tuple) and command[0] == "b12x-environment":
+            os.environ.update(_validate_b12x_environment(command[1]))
+            command = receive_object(control)
         if isinstance(command, tuple) and command[0] == "checkpoint-fabric":
             from .checkpoint_fabric import FabricTransport
 
@@ -632,7 +663,11 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
         source_scope = source.activate()
         snapshot = source_scope.__enter__()
         assignment = receive_object(control)
-        config, prepare = assignment["config"], assignment["prepare"]
+        b12x_env = _validate_b12x_environment(assignment.get("b12x_environment"))
+        if b12x_env:
+            os.environ.update(b12x_env)
+        config = _remap_peer_config(assignment["config"], kernel_cache=kernel_cache)
+        prepare = assignment["prepare"]
         store_host, store_port = assignment["store"]
         _use_interface(control.getsockname()[0])
         import torch.distributed as dist
@@ -686,7 +721,8 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
                 if progress is not None:
                     progress(f"exporting rank {rank}")
                 context = export_options(peer_cache, no_weights=settings.no_weights,
-                    reuse_weights=settings.reuse_weights, remote_cache=True)
+                    reuse_weights=settings.reuse_weights, remote_cache=True,
+                    kernel_cache=kernel_cache)
                 with context:
                     core = export_model(model, recorder, storage, path, options=options,
                                            bundle_only=True, sources=True)
