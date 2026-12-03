@@ -405,10 +405,12 @@ pub fn validate_completion(
 
 pub fn validate_prompt_data(config: &ModelConfig, tokens: &[u32], data: &PromptData) -> Result<()> {
     let positions = config.contract.frontend.position_dimensions;
+    // Temporal axis p[0] is non-negative; spatial axes p[1]/p[2] may be negative
+    // under centered M-RoPE schemes (e.g. QwenPositionScheme::CenteredStep).
     if (positions == 0 && !data.positions.is_empty())
         || (positions == 3
             && (data.positions.len() != tokens.len()
-                || data.positions.iter().flatten().any(|p| *p < 0)))
+                || data.positions.iter().any(|p| p[0] < 0)))
         || (!data.vision_token_indices.is_empty()
             && (data.vision_token_indices.len() != tokens.len()
                 || data

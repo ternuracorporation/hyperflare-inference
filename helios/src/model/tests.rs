@@ -2445,3 +2445,23 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
         (1064i64..1576).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn validate_prompt_data_allows_negative_centered_spatial_positions_but_rejects_negative_temporal() {
+    let mut cfg = config();
+    cfg.contract.frontend.position_dimensions = 3;
+    let tokens = vec![10u32, 11, 12];
+
+    let centered = PromptData {
+        positions: vec![[3, -11, -5], [3, -11, -4], [4, 4, 4]],
+        ..PromptData::default()
+    };
+    validate_prompt_data(&cfg, &tokens, &centered)
+        .expect("signed spatial H/W coordinates must be accepted for centered M-RoPE");
+
+    let bad_temporal = PromptData {
+        positions: vec![[-1, 0, 0], [0, 0, 0], [1, 1, 1]],
+        ..PromptData::default()
+    };
+    assert!(validate_prompt_data(&cfg, &tokens, &bad_temporal).is_err());
+}
